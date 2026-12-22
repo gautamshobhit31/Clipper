@@ -297,3 +297,13 @@ Airbag just wanted a quiet nap on the couch and got dragged into a sky musical �
 ```text
 Take the Whiskey out now 🥃🎸 @venicesaintsofficial #takethewhiskey #venicesaints #rock #newmusic
 ```
+
+### Cloud Render — 2026-12-23 00:36 IST — `ig_cloud_20261223_doctor_doom_molten_mask.mp4` (54.8s)
+- **Account:** @random_shyt0 · **Campaign:** Organic Growth (Dark Cinema Lore) · **Best Time:** 21:30 PM IST
+- **Title:** The Dark Truth Behind Doctor Doom's Mask
+```text
+The iron mask was never meant to hide an accident.
+Doctor Doom burned away his own humanity long before he claimed the multiverse.
+
+#doctordoom #marvellore #darkcinema #secretwars #cinematiclore
+```
