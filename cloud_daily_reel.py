@@ -12,9 +12,11 @@ import asyncio
 import datetime as dt
 import json
 import os
+import random
 import re
 import subprocess
 import sys
+import urllib.parse
 from pathlib import Path
 
 import edge_tts
@@ -152,6 +154,43 @@ def make_atmospheric_canvas(prompt: str, out_path: Path, scene_idx: int) -> Path
     return out_path
 
 
+def generate_pollinations_image(prompt: str, out_path: Path, scene_idx: int) -> bool:
+    """Free real AI dark-cinema image fallback (no API key or billing needed).
+    Crops the bottom 8% to remove any corner badge before resizing to 1080x1920."""
+    q = urllib.parse.quote(
+        f"{prompt.strip()} vertical 9:16, dramatic chiaroscuro cinema lighting, "
+        "35mm film grain, moody dark atmosphere, no text, no watermark, no logos"
+    )
+    for attempt in range(2):
+        seed = random.randint(1000, 999999) + scene_idx * 17
+        url = f"https://image.pollinations.ai/prompt/{q}?width=768&height=1440&nologo=true&seed={seed}"
+        try:
+            r = requests.get(url, timeout=60)
+            if r.ok and "image" in r.headers.get("content-type", "") and len(r.content) > 10000:
+                out_path.write_bytes(r.content)
+                img = Image.open(out_path).convert("RGB")
+                iw, ih = img.size
+                # Crop bottom 8% cleanly to strip any corner watermark
+                img = img.crop((0, 0, iw, int(ih * 0.92)))
+                iw, ih = img.size
+                target_ratio = W / H
+                if iw / ih > target_ratio:
+                    nw = int(ih * target_ratio)
+                    left = (iw - nw) // 2
+                    img = img.crop((left, 0, left + nw, ih))
+                else:
+                    nh = int(iw / target_ratio)
+                    top = (ih - nh) // 2
+                    img = img.crop((0, top, iw, top + nh))
+                img = img.resize((W, H), Image.Resampling.LANCZOS)
+                img.save(out_path, quality=94)
+                print(f"[image] Pollinations generated scene {scene_idx + 1} ({len(r.content)} bytes).")
+                return True
+        except Exception as exc:
+            print(f"[image] Pollinations attempt {attempt + 1} failed: {type(exc).__name__}: {str(exc)[:120]}")
+    return False
+
+
 def generate_keyframe(client: genai.Client, prompt: str, out_path: Path, scene_idx: int = 0) -> tuple[Path, bool]:
     full_prompt = (
         f"{prompt.strip()} Vertical 9:16 framing, dramatic chiaroscuro cinema lighting, "
@@ -194,6 +233,8 @@ def generate_keyframe(client: genai.Client, prompt: str, out_path: Path, scene_i
             return out_path, True
         except Exception as exc:
             print(f"[image] {model_name} unavailable: {type(exc).__name__}: {str(exc)[:140]}")
+    if generate_pollinations_image(prompt, out_path, scene_idx):
+        return out_path, False
     print(f"[image] Using atmospheric dark-cinema fallback canvas for scene {scene_idx + 1}.")
     return make_atmospheric_canvas(prompt, out_path, scene_idx), False
 
@@ -321,7 +362,8 @@ def render_reel(script: dict, out_mp4: Path) -> float:
             if not ok:
                 image_api_available = False
         else:
-            make_atmospheric_canvas(sc["image_prompt"], img_path, i)
+            if not generate_pollinations_image(sc["image_prompt"], img_path, i):
+                make_atmospheric_canvas(sc["image_prompt"], img_path, i)
         print(f"[scene {i+1}/{len(script['scenes'])}] Synthesizing TTS...")
         dur, words = asyncio.run(synthesize_scene_tts(sc["narration"], mp3_path))
         pad_dur = dur + 0.32
