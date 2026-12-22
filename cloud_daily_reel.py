@@ -199,24 +199,34 @@ def generate_keyframe(client: genai.Client, prompt: str, out_path: Path, scene_i
 
 
 async def synthesize_scene_tts(text: str, mp3_path: Path) -> tuple[float, list[dict]]:
-    voice = "en-US-AndrewNeural"
-    comm = edge_tts.Communicate(text, voice=voice, rate="+6%", pitch="-5Hz", boundary="WordBoundary")
-    words: list[dict] = []
-    with mp3_path.open("wb") as f:
-        async for chunk in comm.stream():
-            if chunk["type"] == "audio":
-                f.write(chunk["data"])
-            elif chunk["type"] == "WordBoundary":
-                start_s = chunk["offset"] / 10_000_000.0
-                dur_s = chunk["duration"] / 10_000_000.0
-                words.append({"w": chunk["text"], "s": start_s, "e": start_s + dur_s})
-    dur = float(
-        subprocess.check_output(
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(mp3_path)],
-            text=True,
-        ).strip()
-    )
-    return dur, words
+    voices = ["en-US-AndrewNeural", "en-US-ChristopherNeural", "en-US-GuyNeural"]
+    last_err = None
+    for voice in voices:
+        for attempt in range(2):
+            try:
+                comm = edge_tts.Communicate(text, voice=voice, rate="+6%", pitch="-5Hz", boundary="WordBoundary")
+                words: list[dict] = []
+                with mp3_path.open("wb") as f:
+                    async for chunk in comm.stream():
+                        if chunk["type"] == "audio":
+                            f.write(chunk["data"])
+                        elif chunk["type"] == "WordBoundary":
+                            start_s = chunk["offset"] / 10_000_000.0
+                            dur_s = chunk["duration"] / 10_000_000.0
+                            words.append({"w": chunk["text"], "s": start_s, "e": start_s + dur_s})
+                if mp3_path.exists() and mp3_path.stat().st_size > 1000:
+                    dur = float(
+                        subprocess.check_output(
+                            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(mp3_path)],
+                            text=True,
+                        ).strip()
+                    )
+                    return dur, words
+            except Exception as exc:
+                last_err = exc
+                print(f"[tts] {voice} attempt {attempt + 1} failed: {type(exc).__name__}: {str(exc)[:140]}")
+                await asyncio.sleep(2 * (attempt + 1))
+    raise RuntimeError(f"All TTS voices failed: {last_err}")
 
 
 def ass_time(t: float) -> str:
@@ -299,13 +309,19 @@ def render_reel(script: dict, out_mp4: Path) -> float:
     scene_mp3s: list[Path] = []
     scene_timings: list[dict] = []
     cursor = 0.0
+    image_api_available = True
 
     for i, sc in enumerate(script["scenes"]):
         img_path = WORK_DIR / f"scene_{i}.jpg"
         mp3_path = WORK_DIR / f"scene_{i}.mp3"
         seg_mp4 = WORK_DIR / f"scene_{i}.mp4"
         print(f"[scene {i+1}/{len(script['scenes'])}] Generating unique keyframe...")
-        generate_keyframe(client, sc["image_prompt"], img_path, scene_idx=i)
+        if image_api_available:
+            _, ok = generate_keyframe(client, sc["image_prompt"], img_path, scene_idx=i)
+            if not ok:
+                image_api_available = False
+        else:
+            make_atmospheric_canvas(sc["image_prompt"], img_path, i)
         print(f"[scene {i+1}/{len(script['scenes'])}] Synthesizing TTS...")
         dur, words = asyncio.run(synthesize_scene_tts(sc["narration"], mp3_path))
         pad_dur = dur + 0.32
