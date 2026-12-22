@@ -93,55 +93,109 @@ Return ONLY valid JSON with this exact schema:
 }}
 Include exactly 6 scenes."""
 
-    resp = client.models.generate_content(
-        model="gemini-4-hydrogen",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.85,
-        ),
-    )
-    data = json.loads(resp.text)
-    if len(data.get("scenes", [])) < 4:
-        raise RuntimeError(f"Unexpected script schema: {list(data.keys())}")
-    # Enforce no trailing question mark in caption just in case
-    data["caption"] = data["caption"].replace("?", ".")
-    return data
+    text_models = ["gemini-4-hydrogen", "gemini-3.5-flash-lite"]
+    last_err = None
+    for model_name in text_models:
+        for attempt in range(2):
+            try:
+                print(f"[script] Trying {model_name} (attempt {attempt + 1})...")
+                resp = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.85,
+                    ),
+                )
+                data = json.loads(resp.text)
+                if len(data.get("scenes", [])) < 4:
+                    raise RuntimeError(f"Unexpected script schema: {list(data.keys())}")
+                data["caption"] = data["caption"].replace("?", ".")
+                return data
+            except Exception as exc:
+                last_err = exc
+                print(f"[script] {model_name} failed: {type(exc).__name__}: {str(exc)[:180]}")
+    raise RuntimeError(f"All text models failed: {last_err}")
 
 
-def generate_keyframe(client: genai.Client, prompt: str, out_path: Path) -> Path:
+def make_atmospheric_canvas(prompt: str, out_path: Path, scene_idx: int) -> Path:
+    """Fallback dark-cinema vertical backdrop when image-gen quota returns 429."""
+    palettes = [
+        ((10, 14, 24), (42, 18, 28), (180, 130, 50)),
+        ((8, 18, 22), (18, 48, 56), (90, 175, 190)),
+        ((16, 10, 18), (58, 20, 32), (210, 95, 65)),
+        ((10, 16, 14), (24, 52, 42), (120, 200, 145)),
+        ((14, 12, 22), (46, 30, 68), (165, 135, 220)),
+        ((18, 14, 10), (54, 34, 18), (225, 165, 70)),
+    ]
+    c_top, c_mid, c_accent = palettes[scene_idx % len(palettes)]
+    img = Image.new("RGB", (W, H), c_top)
+    draw = ImageDraw.Draw(img)
+    for y in range(H):
+        t = y / H
+        if t < 0.55:
+            u = t / 0.55
+            col = tuple(int(c_top[k] * (1 - u) + c_mid[k] * u) for k in range(3))
+        else:
+            u = (t - 0.55) / 0.45
+            col = tuple(int(c_mid[k] * (1 - u) + c_top[k] * u) for k in range(3))
+        draw.line([(0, y), (W, y)], fill=col)
+    # Soft moody cinematic spotlight glow
+    glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    cx, cy = W // 2 + (scene_idx % 2 * 120 - 60), int(H * 0.42)
+    for r in range(420, 40, -18):
+        alpha = int(18 * (1 - r / 420) ** 1.3)
+        gd.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(c_accent[0], c_accent[1], c_accent[2], alpha))
+    img = Image.alpha_composite(img.convert("RGBA"), glow).convert("RGB")
+    img.save(out_path, quality=94)
+    return out_path
+
+
+def generate_keyframe(client: genai.Client, prompt: str, out_path: Path, scene_idx: int = 0) -> tuple[Path, bool]:
     full_prompt = (
         f"{prompt.strip()} Vertical 9:16 framing, dramatic chiaroscuro cinema lighting, "
         "shallow depth of field, 35mm film grain, photorealistic. "
         "No text, no words, no watermarks, no logos."
     )
-    resp = client.models.generate_images(
-        model="gemini-nano-banana-3",
-        prompt=full_prompt,
-        config=types.GenerateImagesConfig(
-            number_of_images=1,
-            aspect_ratio="9:16",
-            output_mime_type="image/jpeg",
-        ),
-    )
-    img_bytes = resp.generated_images[0].image.image_bytes
-    out_path.write_bytes(img_bytes)
-    # Normalize to exact 1080x1920 JPEG
-    img = Image.open(out_path).convert("RGB")
-    if img.size != (W, H):
-        iw, ih = img.size
-        target_ratio = W / H
-        if iw / ih > target_ratio:
-            nw = int(ih * target_ratio)
-            left = (iw - nw) // 2
-            img = img.crop((left, 0, left + nw, ih))
-        else:
-            nh = int(iw / target_ratio)
-            top = (ih - nh) // 2
-            img = img.crop((0, top, iw, top + nh))
-        img = img.resize((W, H), Image.Resampling.LANCZOS)
-        img.save(out_path, quality=94)
-    return out_path
+    for model_name in ("gemini-nano-banana-3", "gemini-nano-banana-2.1"):
+        try:
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=full_prompt,
+                config=types.GenerateContentConfig(
+                    response_modalities=["IMAGE"],
+                    image_config=types.ImageConfig(aspect_ratio="9:16"),
+                ),
+            )
+            imgs = [
+                p.inline_data
+                for cand in (resp.candidates or [])
+                for p in (cand.content.parts or [])
+                if getattr(p, "inline_data", None)
+            ]
+            if not imgs:
+                continue
+            out_path.write_bytes(imgs[0].data)
+            img = Image.open(out_path).convert("RGB")
+            if img.size != (W, H):
+                iw, ih = img.size
+                target_ratio = W / H
+                if iw / ih > target_ratio:
+                    nw = int(ih * target_ratio)
+                    left = (iw - nw) // 2
+                    img = img.crop((left, 0, left + nw, ih))
+                else:
+                    nh = int(iw / target_ratio)
+                    top = (ih - nh) // 2
+                    img = img.crop((0, top, iw, top + nh))
+                img = img.resize((W, H), Image.Resampling.LANCZOS)
+                img.save(out_path, quality=94)
+            return out_path, True
+        except Exception as exc:
+            print(f"[image] {model_name} unavailable: {type(exc).__name__}: {str(exc)[:140]}")
+    print(f"[image] Using atmospheric dark-cinema fallback canvas for scene {scene_idx + 1}.")
+    return make_atmospheric_canvas(prompt, out_path, scene_idx), False
 
 
 async def synthesize_scene_tts(text: str, mp3_path: Path) -> tuple[float, list[dict]]:
@@ -251,7 +305,7 @@ def render_reel(script: dict, out_mp4: Path) -> float:
         mp3_path = WORK_DIR / f"scene_{i}.mp3"
         seg_mp4 = WORK_DIR / f"scene_{i}.mp4"
         print(f"[scene {i+1}/{len(script['scenes'])}] Generating unique keyframe...")
-        generate_keyframe(client, sc["image_prompt"], img_path)
+        generate_keyframe(client, sc["image_prompt"], img_path, scene_idx=i)
         print(f"[scene {i+1}/{len(script['scenes'])}] Synthesizing TTS...")
         dur, words = asyncio.run(synthesize_scene_tts(sc["narration"], mp3_path))
         pad_dur = dur + 0.32
