@@ -89,11 +89,12 @@ Return ONLY valid JSON with this exact schema:
     {{
       "chapter": "THE MYSTERY",
       "narration": "Spoken sentence(s) for this scene.",
+      "youtube_query": "short 4-6 word YouTube search for real dark cinematic footage matching this scene",
       "image_prompt": "Photorealistic vertical 9:16 dark cinematic movie still description, moody lighting, zero text or logos."
     }}
   ]
 }}
-Include exactly 6 scenes."""
+Include exactly 6 scenes, each with a DIFFERENT youtube_query so cuts come from multiple different sources."""
 
     text_models = ["gemini-4-hydrogen", "gemini-3.5-flash-lite"]
     last_err = None
@@ -341,6 +342,92 @@ def make_vignette(path: Path) -> Path:
     return path
 
 
+def download_youtube_segment(query: str, out_mp4: Path, target_dur: float, used_ids: set[str]) -> bool:
+    """Download a unique short moving clip from YouTube via yt-dlp, skipping intros/outros
+    and avoiding previously used video IDs. Mutes original audio and formats as 1080x1920."""
+    raw_dir = WORK_DIR / "yt_raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    search = f"ytsearch4:{query}"
+    try:
+        meta_out = subprocess.check_output(
+            [
+                "yt-dlp", "--dump-json", "--no-playlist", "--flat-playlist",
+                search,
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+        )
+    except Exception as exc:
+        print(f"[yt] search failed for '{query}': {type(exc).__name__}: {str(exc)[:100]}")
+        return False
+
+    candidates = []
+    for line in meta_out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            info = json.loads(line)
+        except Exception:
+            continue
+        vid = info.get("id")
+        dur = info.get("duration") or 0
+        if not vid or vid in used_ids:
+            continue
+        if 20 <= dur <= 600:
+            candidates.append((vid, dur))
+
+    for vid, dur in candidates:
+        raw_path = raw_dir / f"{vid}.mp4"
+        url = f"https://www.youtube.com/watch?v={vid}"
+        try:
+            print(f"[yt] Downloading unique clip {vid} ({dur:.0f}s) for '{query}'...")
+            subprocess.run(
+                [
+                    "yt-dlp", "-f", "bestvideo[height<=720][ext=mp4]/best[height<=720][ext=mp4]/best[height<=720]",
+                    "--no-playlist", "--socket-timeout", "20", "-o", str(raw_path), url,
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=90,
+            )
+            if not raw_path.exists() or raw_path.stat().st_size < 50_000:
+                continue
+            # Skip first 12% and last 18% to avoid studio intros, watermarks, and end cards
+            safe_start = max(2.0, dur * 0.12)
+            safe_end = max(safe_start + target_dur + 1.0, dur * 0.82)
+            if safe_end - safe_start < target_dur:
+                safe_start = 0.0
+            vf = (
+                f"scale={W}:{H}:force_original_aspect_ratio=increase,"
+                f"crop={W}:{H},fps={FPS},format=yuv420p"
+            )
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-ss", f"{safe_start:.2f}", "-i", str(raw_path),
+                    "-t", f"{target_dur:.3f}", "-vf", vf,
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-an", str(out_mp4),
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=90,
+            )
+            used_ids.add(vid)
+            try:
+                raw_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+            print(f"[yt] Cut {target_dur:.1f}s from YouTube video {vid} (muted, 1080x1920).")
+            return True
+        except Exception as exc:
+            print(f"[yt] failed on {vid}: {type(exc).__name__}: {str(exc)[:100]}")
+            raw_path.unlink(missing_ok=True)
+    return False
+
+
 def render_reel(script: dict, out_mp4: Path) -> float:
     WORK_DIR.mkdir(parents=True, exist_ok=True)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -351,37 +438,43 @@ def render_reel(script: dict, out_mp4: Path) -> float:
     scene_timings: list[dict] = []
     cursor = 0.0
     image_api_available = True
+    used_yt_ids: set[str] = set()
 
     for i, sc in enumerate(script["scenes"]):
         img_path = WORK_DIR / f"scene_{i}.jpg"
         mp3_path = WORK_DIR / f"scene_{i}.mp3"
         seg_mp4 = WORK_DIR / f"scene_{i}.mp4"
-        print(f"[scene {i+1}/{len(script['scenes'])}] Generating unique keyframe...")
-        if image_api_available:
-            _, ok = generate_keyframe(client, sc["image_prompt"], img_path, scene_idx=i)
-            if not ok:
-                image_api_available = False
-        else:
-            if not generate_pollinations_image(sc["image_prompt"], img_path, i):
-                make_atmospheric_canvas(sc["image_prompt"], img_path, i)
         print(f"[scene {i+1}/{len(script['scenes'])}] Synthesizing TTS...")
         dur, words = asyncio.run(synthesize_scene_tts(sc["narration"], mp3_path))
         pad_dur = dur + 0.32
         frames = max(int(round(pad_dur * FPS)), 30)
 
-        # Gentle alternating zoom-in / zoom-out Ken Burns motion
-        if i % 2 == 0:
-            zp = f"zoompan=z='min(zoom+0.0009,1.12)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={W}x{H}:fps={FPS}"
-        else:
-            zp = f"zoompan=z='if(lte(zoom,1.0),1.12,max(1.001,zoom-0.0009))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={W}x{H}:fps={FPS}"
+        yt_query = sc.get("youtube_query") or sc.get("chapter") or script["title"]
+        print(f"[scene {i+1}/{len(script['scenes'])}] Fetching unique YouTube clip: '{yt_query}'...")
+        got_video = download_youtube_segment(yt_query, seg_mp4, pad_dur, used_yt_ids)
 
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-i", str(img_path), "-vf", f"{zp},format=yuv420p",
-                "-t", f"{pad_dur:.3f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-an", str(seg_mp4),
-            ],
-            check=True,
-        )
+        if not got_video:
+            print(f"[scene {i+1}/{len(script['scenes'])}] YouTube unavailable — generating fallback image...")
+            if image_api_available:
+                _, ok = generate_keyframe(client, sc["image_prompt"], img_path, scene_idx=i)
+                if not ok:
+                    image_api_available = False
+            else:
+                if not generate_pollinations_image(sc["image_prompt"], img_path, i):
+                    make_atmospheric_canvas(sc["image_prompt"], img_path, i)
+
+            if i % 2 == 0:
+                zp = f"zoompan=z='min(zoom+0.0009,1.12)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={W}x{H}:fps={FPS}"
+            else:
+                zp = f"zoompan=z='if(lte(zoom,1.0),1.12,max(1.001,zoom-0.0009))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={W}x{H}:fps={FPS}"
+
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-i", str(img_path), "-vf", f"{zp},format=yuv420p",
+                    "-t", f"{pad_dur:.3f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-an", str(seg_mp4),
+                ],
+                check=True,
+            )
         scene_mp4s.append(seg_mp4)
         scene_mp3s.append(mp3_path)
         scene_timings.append({"chapter": sc["chapter"], "start": cursor, "end": cursor + pad_dur, "words": words})
