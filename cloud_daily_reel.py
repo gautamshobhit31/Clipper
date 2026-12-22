@@ -1,0 +1,393 @@
+"""Cloud Daily Reel Generator & Telegram Delivery (laptop-OFF GitHub Actions).
+
+Reads REEL_RULES.md + MASTER_LAUNCH_SCHEDULE.md, generates a brand-new 50-65s
+multi-act dark-cinema lore script + 6 unique 9:16 keyframes via GEMINI_API_KEY,
+renders with edge_tts + Pillow + FFmpeg (1080x1920, H.264/AAC), updates
+MASTER_LAUNCH_SCHEDULE.md, and sends the finished MP4 + caption straight to
+your phone via Telegram Bot API.
+"""
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import edge_tts
+import requests
+from google import genai
+from google.genai import types
+from PIL import Image, ImageDraw, ImageFont
+
+ROOT = Path(__file__).resolve().parent
+RULES_PATH = ROOT / "REEL_RULES.md"
+SCHED_PATH = ROOT / "MASTER_LAUNCH_SCHEDULE.md"
+WORK_DIR = ROOT / "work" / "cloud_run"
+OUT_DIR = ROOT / "out" / "ig_random_shyt0"
+
+W, H = 1080, 1920
+FPS = 30
+
+
+def find_font(bold: bool = False, serif: bool = False) -> str:
+    if serif:
+        cands = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf" if bold else "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+            r"C:\Windows\Fonts\georgiab.ttf" if bold else r"C:\Windows\Fonts\georgia.ttf",
+        ]
+    else:
+        cands = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            r"C:\Windows\Fonts\arialbd.ttf" if bold else r"C:\Windows\Fonts\arial.ttf",
+        ]
+    for p in cands:
+        if Path(p).exists():
+            return p
+    return ""
+
+
+def load_font(size: int, bold: bool = False, serif: bool = False) -> ImageFont.FreeTypeFont:
+    path = find_font(bold=bold, serif=serif)
+    return ImageFont.truetype(path, size) if path else ImageFont.load_default()
+
+
+def generate_script(client: genai.Client, rules_text: str, schedule_text: str) -> dict:
+    recent_tail = schedule_text[-3500:] if len(schedule_text) > 3500 else schedule_text
+    prompt = f"""You are a viral dark-cinema Instagram Reels scriptwriter for @random_shyt0.
+
+STRICT RULES (never violate any rule):
+{rules_text}
+
+RECENTLY SCHEDULED / ALREADY USED TOPICS (never repeat these):
+{recent_tail}
+
+Create ONE brand-new 50-65 second deep multi-act lore breakdown Reel for @random_shyt0 (dark prestige TV, sci-fi, cyberpunk, MCU/Doctor Doom lore, House of the Dragon, The Walking Dead, Blade Runner, Dune, Severance, Dark, etc.).
+
+CRITICAL CONSTRAINTS:
+- ZERO questions anywhere in the narration, chapter titles, or caption! Do NOT end with "Would you...?", "Agree?", "Drop your take", or any question mark. End on a chilling factual payoff or seamless loop statement.
+- NEVER write "FAN THEORY" anywhere. Use editorial labels like "THE MYSTERY", "CLUE ONE", "CLUE TWO", "THE HIDDEN LINK", "THE PAYOFF".
+- Target 145-165 spoken words total across 6 scenes (each scene 22-28 words).
+- Every scene must have a completely UNIQUE dark cinematic photorealistic vertical 9:16 image prompt (no text overlays, no watermarks, no studio logos, no movie posters).
+
+Return ONLY valid JSON with this exact schema:
+{{
+  "slug": "short_snake_case_id",
+  "title": "Short editorial title",
+  "account": "@random_shyt0",
+  "campaign": "Organic Growth (Dark Cinema Lore)",
+  "upload_time_ist": "21:30 PM IST",
+  "caption": "2 short punchy declarative lines (NO question marks) + 5 relevant hashtags",
+  "scenes": [
+    {{
+      "chapter": "THE MYSTERY",
+      "narration": "Spoken sentence(s) for this scene.",
+      "image_prompt": "Photorealistic vertical 9:16 dark cinematic movie still description, moody lighting, zero text or logos."
+    }}
+  ]
+}}
+Include exactly 6 scenes."""
+
+    resp = client.models.generate_content(
+        model="gemini-4-hydrogen",
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.85,
+        ),
+    )
+    data = json.loads(resp.text)
+    if len(data.get("scenes", [])) < 4:
+        raise RuntimeError(f"Unexpected script schema: {list(data.keys())}")
+    # Enforce no trailing question mark in caption just in case
+    data["caption"] = data["caption"].replace("?", ".")
+    return data
+
+
+def generate_keyframe(client: genai.Client, prompt: str, out_path: Path) -> Path:
+    full_prompt = (
+        f"{prompt.strip()} Vertical 9:16 framing, dramatic chiaroscuro cinema lighting, "
+        "shallow depth of field, 35mm film grain, photorealistic. "
+        "No text, no words, no watermarks, no logos."
+    )
+    resp = client.models.generate_images(
+        model="gemini-nano-banana-3",
+        prompt=full_prompt,
+        config=types.GenerateImagesConfig(
+            number_of_images=1,
+            aspect_ratio="9:16",
+            output_mime_type="image/jpeg",
+        ),
+    )
+    img_bytes = resp.generated_images[0].image.image_bytes
+    out_path.write_bytes(img_bytes)
+    # Normalize to exact 1080x1920 JPEG
+    img = Image.open(out_path).convert("RGB")
+    if img.size != (W, H):
+        iw, ih = img.size
+        target_ratio = W / H
+        if iw / ih > target_ratio:
+            nw = int(ih * target_ratio)
+            left = (iw - nw) // 2
+            img = img.crop((left, 0, left + nw, ih))
+        else:
+            nh = int(iw / target_ratio)
+            top = (ih - nh) // 2
+            img = img.crop((0, top, iw, top + nh))
+        img = img.resize((W, H), Image.Resampling.LANCZOS)
+        img.save(out_path, quality=94)
+    return out_path
+
+
+async def synthesize_scene_tts(text: str, mp3_path: Path) -> tuple[float, list[dict]]:
+    voice = "en-US-AndrewNeural"
+    comm = edge_tts.Communicate(text, voice=voice, rate="+6%", pitch="-5Hz", boundary="WordBoundary")
+    words: list[dict] = []
+    with mp3_path.open("wb") as f:
+        async for chunk in comm.stream():
+            if chunk["type"] == "audio":
+                f.write(chunk["data"])
+            elif chunk["type"] == "WordBoundary":
+                start_s = chunk["offset"] / 10_000_000.0
+                dur_s = chunk["duration"] / 10_000_000.0
+                words.append({"w": chunk["text"], "s": start_s, "e": start_s + dur_s})
+    dur = float(
+        subprocess.check_output(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(mp3_path)],
+            text=True,
+        ).strip()
+    )
+    return dur, words
+
+
+def ass_time(t: float) -> str:
+    t = max(0.0, t)
+    cs = int(round(t * 100))
+    return f"{cs // 360000}:{(cs // 6000) % 60:02d}:{(cs // 100) % 60:02d}.{cs % 100:02d}"
+
+
+def esc_ass(s: str) -> str:
+    return s.replace("\\", "").replace("{", "(").replace("}", ")")
+
+
+def build_ass(scene_timings: list[dict], total_dur: float, ass_path: Path) -> Path:
+    sans_font = "DejaVu Sans" if Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf").exists() else "Arial"
+    serif_font = "DejaVu Serif" if Path("/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf").exists() else "Georgia"
+    lines = [
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        f"PlayResX: {W}",
+        f"PlayResY: {H}",
+        "WrapStyle: 0",
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        f"Style: Chapter,{serif_font},44,&H00E8E8E8,&H00FFFFFF,&H00000000,&H80000000,1,0,0,0,100,100,4,0,1,3,2,8,60,60,180,1",
+        f"Style: Cap,{sans_font},62,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,1,0,0,0,100,100,1,0,1,5,3,2,70,70,360,1",
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+    for st in scene_timings:
+        ch = esc_ass(st["chapter"].upper())
+        lines.append(f"Dialogue: 2,{ass_time(st['start'])},{ass_time(st['end'])},Chapter,,0,0,0,,{{\\fad(250,250)}}{ch}")
+        words = st["words"]
+        chunk: list[dict] = []
+        chunks: list[list[dict]] = []
+        for w in words:
+            chunk.append(w)
+            if len(chunk) >= 3 or w["w"][-1:] in ".!,:;":
+                chunks.append(chunk)
+                chunk = []
+        if chunk:
+            chunks.append(chunk)
+        for ci, ch_words in enumerate(chunks):
+            next_s = chunks[ci + 1][0]["s"] if ci + 1 < len(chunks) else st["end"] - st["start"]
+            for k, w in enumerate(ch_words):
+                ws = st["start"] + w["s"]
+                we = st["start"] + (ch_words[k + 1]["s"] if k + 1 < len(ch_words) else min(w["e"] + 0.14, next_s))
+                if we <= ws + 0.02:
+                    continue
+                parts = []
+                for j, x in enumerate(ch_words):
+                    txt = esc_ass(x["w"].upper())
+                    parts.append("{\\c&H00D4FF&}" + txt + "{\\c&HFFFFFF&}" if j == k else txt)
+                lines.append(f"Dialogue: 1,{ass_time(ws)},{ass_time(we)},Cap,,0,0,0,,{' '.join(parts)}")
+    ass_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return ass_path
+
+
+def make_vignette(path: Path) -> Path:
+    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    # Darken top & bottom bands smoothly for readable typography
+    for y in range(420):
+        alpha = int(175 * (1 - y / 420) ** 1.6)
+        draw.line([(0, y), (W, y)], fill=(0, 0, 0, alpha))
+    for y in range(H - 680, H):
+        alpha = int(205 * ((y - (H - 680)) / 680) ** 1.4)
+        draw.line([(0, y), (W, y)], fill=(0, 0, 0, alpha))
+    img.save(path)
+    return path
+
+
+def render_reel(script: dict, out_mp4: Path) -> float:
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    client = genai.Client()
+
+    scene_mp4s: list[Path] = []
+    scene_mp3s: list[Path] = []
+    scene_timings: list[dict] = []
+    cursor = 0.0
+
+    for i, sc in enumerate(script["scenes"]):
+        img_path = WORK_DIR / f"scene_{i}.jpg"
+        mp3_path = WORK_DIR / f"scene_{i}.mp3"
+        seg_mp4 = WORK_DIR / f"scene_{i}.mp4"
+        print(f"[scene {i+1}/{len(script['scenes'])}] Generating unique keyframe...")
+        generate_keyframe(client, sc["image_prompt"], img_path)
+        print(f"[scene {i+1}/{len(script['scenes'])}] Synthesizing TTS...")
+        dur, words = asyncio.run(synthesize_scene_tts(sc["narration"], mp3_path))
+        pad_dur = dur + 0.32
+        frames = max(int(round(pad_dur * FPS)), 30)
+
+        # Gentle alternating zoom-in / zoom-out Ken Burns motion
+        if i % 2 == 0:
+            zp = f"zoompan=z='min(zoom+0.0009,1.12)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={W}x{H}:fps={FPS}"
+        else:
+            zp = f"zoompan=z='if(lte(zoom,1.0),1.12,max(1.001,zoom-0.0009))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={W}x{H}:fps={FPS}"
+
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", str(img_path), "-vf", f"{zp},format=yuv420p",
+                "-t", f"{pad_dur:.3f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-an", str(seg_mp4),
+            ],
+            check=True,
+        )
+        scene_mp4s.append(seg_mp4)
+        scene_mp3s.append(mp3_path)
+        scene_timings.append({"chapter": sc["chapter"], "start": cursor, "end": cursor + pad_dur, "words": words})
+        cursor += pad_dur
+
+    total_dur = cursor
+    # Concatenate video & audio tracks
+    v_list = WORK_DIR / "v_list.txt"
+    v_list.write_text("\n".join(f"file '{p.as_posix()}'" for p in scene_mp4s) + "\n", encoding="utf-8")
+    v_raw = WORK_DIR / "video_raw.mp4"
+    subprocess.run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(v_list), "-c", "copy", str(v_raw)], check=True)
+
+    a_inputs = []
+    for p in scene_mp3s:
+        a_inputs += ["-i", str(p)]
+    a_filter = "".join(f"[{i}:a]apad=pad_dur=0.32[a{i}];" for i in range(len(scene_mp3s)))
+    a_filter += "".join(f"[a{i}]" for i in range(len(scene_mp3s))) + f"concat=n={len(scene_mp3s)}:v=0:a=1[vo]"
+    vo_wav = WORK_DIR / "vo.wav"
+    subprocess.run(["ffmpeg", "-y", *a_inputs, "-filter_complex", a_filter, "-map", "[vo]", "-ar", "44100", "-ac", "2", str(vo_wav)], check=True)
+
+    vig_png = make_vignette(WORK_DIR / "vignette.png")
+    ass_path = build_ass(scene_timings, total_dur, WORK_DIR / "captions.ass")
+    ass_esc = ass_path.as_posix().replace(":", r"\:")
+
+    # Dark evolving sub-drone mixed quietly under narration + progress bar + ASS captions
+    fc = (
+        f"[0:v][1:v]overlay=0:0[v1];"
+        f"[v1]ass='{ass_esc}'[v2];"
+        f"[v2]drawbox=x=0:y={H-12}:w='iw*(t/{total_dur:.3f})':h=12:color=#FFD400@0.92:t=fill[vout];"
+        f"aevalsrc=0.045*sin(2*PI*55*t)+0.028*sin(2*PI*82.4*t)+0.015*sin(2*PI*110*t+sin(t)):d={total_dur:.3f}:s=44100[drone];"
+        f"[2:a]loudnorm=I=-14:TP=-1.5:LRA=11[vo];"
+        f"[vo][drone]amix=inputs=2:duration=first:weights=1 0.35[aout]"
+    )
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-i", str(v_raw), "-i", str(vig_png), "-i", str(vo_wav),
+            "-filter_complex", fc, "-map", "[vout]", "-map", "[aout]",
+            "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-t", f"{total_dur:.3f}",
+            str(out_mp4),
+        ],
+        check=True,
+    )
+    final_dur = float(
+        subprocess.check_output(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(out_mp4)],
+            text=True,
+        ).strip()
+    )
+    return final_dur
+
+
+def append_schedule(script: dict, mp4_path: Path, duration: float) -> None:
+    today_ist = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=5, minutes=30)).strftime("%Y-%m-%d %H:%M IST")
+    entry = (
+        f"\n### Cloud Render — {today_ist} — `{mp4_path.name}` ({duration:.1f}s)\n"
+        f"- **Account:** {script['account']} · **Campaign:** {script['campaign']} · **Best Time:** {script['upload_time_ist']}\n"
+        f"- **Title:** {script['title']}\n"
+        f"```text\n{script['caption'].strip()}\n```\n"
+    )
+    with SCHED_PATH.open("a", encoding="utf-8") as f:
+        f.write(entry)
+
+
+def send_telegram(script: dict, mp4_path: Path, duration: float) -> None:
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat_id:
+        print("[telegram] Skipped (TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not set).")
+        return
+
+    caption = (
+        f"🎬 NEW REEL READY ({duration:.1f}s)\n"
+        f"Account: {script['account']}\n"
+        f"Campaign: {script['campaign']}\n"
+        f"Upload Time: {script['upload_time_ist']}\n\n"
+        f"Caption (copy-paste):\n{script['caption'].strip()}"
+    )
+    # Telegram sendVideo caption limit is 1024 chars
+    if len(caption) > 1000:
+        caption = caption[:997] + "..."
+
+    size_mb = mp4_path.stat().st_size / (1024 * 1024)
+    print(f"[telegram] Sending {mp4_path.name} ({size_mb:.1f} MB) to chat {chat_id}...")
+    with mp4_path.open("rb") as vf:
+        r = requests.post(
+            f"https://api.telegram.org/bot{token}/sendVideo",
+            data={"chat_id": chat_id, "caption": caption, "supports_streaming": "true"},
+            files={"video": (mp4_path.name, vf, "video/mp4")},
+            timeout=180,
+        )
+    if not r.ok:
+        raise RuntimeError(f"Telegram sendVideo failed ({r.status_code}): {r.text}")
+    print("[telegram] Sent video + caption notification successfully!")
+
+
+def main() -> None:
+    if not os.environ.get("GEMINI_API_KEY"):
+        raise RuntimeError("Missing GEMINI_API_KEY environment variable.")
+    rules_text = RULES_PATH.read_text(encoding="utf-8") if RULES_PATH.exists() else ""
+    sched_text = SCHED_PATH.read_text(encoding="utf-8") if SCHED_PATH.exists() else ""
+
+    client = genai.Client()
+    print("[1/4] Generating deep-lore script via Gemini...")
+    script = generate_script(client, rules_text, sched_text)
+    slug = re.sub(r"[^a-z0-9_]+", "_", script["slug"].lower()).strip("_")[:40]
+    date_tag = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=5, minutes=30)).strftime("%Y%m%d")
+    out_mp4 = OUT_DIR / f"ig_cloud_{date_tag}_{slug}.mp4"
+
+    print(f"[2/4] Rendering {out_mp4.name} ({len(script['scenes'])} unique scenes)...")
+    duration = render_reel(script, out_mp4)
+    print(f"[3/4] Rendered {out_mp4} ({duration:.2f}s, {out_mp4.stat().st_size / 1024 / 1024:.1f} MB)")
+
+    append_schedule(script, out_mp4, duration)
+    print("[4/4] Sending Telegram notification + MP4 to phone...")
+    send_telegram(script, out_mp4, duration)
+    print("DONE!")
+
+
+if __name__ == "__main__":
+    main()
