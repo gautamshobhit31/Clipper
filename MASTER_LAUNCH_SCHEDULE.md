@@ -323,3 +323,13 @@ Replicant memories were never manufactured to comfort the workers. They were eng
 
 #bladerunner #scificinema #darkcinema #cyberpunk #cinematiclore
 ```
+
+### Cloud Render — 2026-12-24 09:53 IST — `ig_cloud_20261224_hotd_harrenhal_weirwood_relay.mp4` (58.3s)
+- **Account:** @random_shyt0 · **Campaign:** Organic Growth (Dark Cinema Lore) · **Best Time:** 21:30 PM IST
+- **Title:** The Hidden Truth Inside Harrenhal
+```text
+Harrenhal was never haunted by dead kings.
+The melted fortress is an ancient weirwood relay designed to break every Targaryen mind.
+
+#houseofthedragon #hotd #darkcinema #targaryen #cinematiclore
+```
