@@ -333,3 +333,13 @@ The melted fortress is an ancient weirwood relay designed to break every Targary
 
 #houseofthedragon #hotd #darkcinema #targaryen #cinematiclore
 ```
+
+### Cloud Render — 2026-12-25 09:55 IST — `ig_cloud_20261225_dune_prescience_golden_path_trap.mp4` (57.3s)
+- **Account:** @random_shyt0 · **Campaign:** Organic Growth (Dark Cinema Lore) · **Best Time:** 21:30 PM IST
+- **Title:** The Trap Inside Dune's Prophecy
+```text
+The Kwisatz Haderach was never meant to save humanity.
+Every vision on Arrakis locked the universe inside a calculated trap.
+
+#dune #dunelore #scificinema #darkcinema #cinematiclore
+```
