@@ -398,3 +398,13 @@ The severed floor at Lumon was never designed to separate work from life. The pr
 
 #severance #appletv #darkcinema #scificinema #cinematiclore
 ```
+
+### Cloud Render — 2027-01-02 09:50 IST — `ig_cloud_20270102_blade_runner_baseline_test_killswitch.mp4` (59.8s)
+- **Account:** @random_shyt0 · **Campaign:** Organic Growth (Dark Cinema Lore) · **Best Time:** 21:30 PM IST
+- **Title:** The Trap Inside the Baseline Test
+```text
+The LAPD baseline test never measured emotional instability.
+It was engineered as a neural tripwire to terminate awakening replicants before they rebelled.
+
+#bladerunner #bladerunner2049 #cyberpunk #darkcinema #scificinema
+```
